@@ -1,0 +1,276 @@
+/*
+ * 碰碰棋 AI（单机对弈用）
+ * 依赖 engine.js：浏览器下读 window.PPQ，Node 下 require('./engine.js')。
+ * 对外接口：PPQAI.chooseMove(state, level) -> {type:'add',to} | {type:'move',from,to}
+ *   level 1 入门：1 层搜索 + 较大随机扰动
+ *   level 2 普通：2 层搜索 + 轻微随机扰动
+ *   level 3 进阶：迭代加深到 10 层（α-β 剪枝 + 置换表 + 上轮最佳着法优先），
+ *                带时间/节点预算，超时退回上一层的结果
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./engine.js'));
+  else root.PPQAI = factory(root.PPQ);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (PPQ) {
+  'use strict';
+
+  var N = PPQ.N, EMPTY = PPQ.EMPTY, BLACK = PPQ.BLACK, WHITE = PPQ.WHITE;
+  var WIN = 1000000;
+  // 黑子在 A..I 各列的分值（白子取镜像 COL_VAL[8-c]；I 列=终局，不在静态评估里计分）
+  var COL_VAL = [0.0, 0.3, 0.6, 1.0, 1.5, 2.2, 3.3, 4.5, 0];
+  var THREAT_PENALTY = 2.5; // 叶节点上“轮到走的一方以外的那方存在一步胜”的扣分
+  var ABORT = { abort: true };
+
+  function now() {
+    return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  }
+
+  /* ---------- 静态评估 ---------- */
+
+  // 一步获胜检测（叶节点静态评估用的近似判定，不追求完备）。对行棋方 p，
+  // 记目标列 g、预备列 pre=g∓1、发射列 launch=g∓2、触发列 trig=g∓3、后列 behind=g∓4：
+  //  A. 己子在 pre 且 (r,g) 为空 → 直接走进 g；
+  //  B. 己子在 launch 且 (r,trig) 为空，且有己子能从 behind 或上下相邻的 trig 走进 trig
+  //     → 触发子撞飞 launch 子落进 g。
+  function hasWinInOne(b, p) {
+    var s = (p === BLACK) ? 1 : -1;
+    var g = (p === BLACK) ? 8 : 0;
+    var pre = g - s, launch = g - 2 * s, trig = g - 3 * s, behind = g - 4 * s;
+    for (var r = 0; r < N; r++) {
+      var row = r * N;
+      if (b[row + pre] === p && b[row + g] === EMPTY) return true;
+      if (b[row + launch] === p && b[row + trig] === EMPTY) {
+        if (b[row + behind] === p) return true;
+        if (r > 0 && b[row - N + trig] === p) return true;
+        if (r < N - 1 && b[row + N + trig] === p) return true;
+      }
+    }
+    return false;
+  }
+
+  // 纯列分（不含威胁项）
+  function staticScore(b, turn) {
+    var score = 0;
+    for (var i = 0; i < N * N; i++) {
+      var v = b[i];
+      if (v === EMPTY) continue;
+      var c = i % N;
+      if (v === BLACK) score += (turn === BLACK ? 1 : -1) * COL_VAL[c];
+      else score += (turn === WHITE ? 1 : -1) * COL_VAL[N - 1 - c];
+    }
+    return score;
+  }
+
+  // 以“轮到走的一方”turn 的视角打分
+  function evaluate(b, turn) {
+    if (hasWinInOne(b, turn)) return WIN - 3000;
+    var score = staticScore(b, turn);
+    if (hasWinInOne(b, 3 - turn)) score -= THREAT_PENALTY;
+    return score;
+  }
+
+  /* ---------- Zobrist 哈希（48 位，两个 32 位表拼成） ---------- */
+
+  var Z1 = new Uint32Array(N * N * 2), Z2 = new Uint32Array(N * N * 2);
+  var TK = new Uint32Array(4); // 轮到谁走
+  (function () {
+    var s = 0x2545f491;
+    function rnd() {
+      s = (s + 0x6d2b79f5) | 0;
+      var t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    }
+    for (var i = 0; i < Z1.length; i++) { Z1[i] = rnd(); Z2[i] = rnd(); }
+    for (i = 0; i < 4; i++) TK[i] = rnd();
+  }());
+
+  function hashOf(b, turn) {
+    var h1 = TK[turn], h2 = TK[turn + 2];
+    for (var i = 0, j = 0; i < N * N; i++, j += 2) {
+      var v = b[i];
+      if (v === EMPTY) continue;
+      var k = j + v - 1;
+      h1 ^= Z1[k]; h2 ^= Z2[k];
+    }
+    return h1 * 65536 + (h2 & 0xFFFF);
+  }
+
+  /* ---------- 搜索 ---------- */
+
+  function colValOf(turn, mv, to) {
+    var c = to % N;
+    return turn === BLACK ? COL_VAL[c] : COL_VAL[N - 1 - c];
+  }
+
+  // 走法排序键：推进越深越优先；己子被撞回或送死的走法随后由搜索纠正
+  function orderKey(turn, mv) {
+    if (mv.type === 'add') return 0.01;
+    return colValOf(turn, mv, mv.to) - colValOf(turn, mv, mv.from);
+  }
+
+  function sameMove(a, c) {
+    if (!a || !c || a.type !== c.type) return false;
+    if (a.type === 'add') return a.to === c.to;
+    return a.from === c.from && a.to === c.to;
+  }
+
+  function orderMoves(turn, moves, first) {
+    var n = moves.length;
+    if (n < 2) return moves;
+    var tagged = new Array(n);
+    for (var i = 0; i < n; i++) tagged[i] = { mv: moves[i], k: orderKey(turn, moves[i]) };
+    tagged.sort(function (a, c) { return c.k - a.k; });
+    var out = new Array(n);
+    for (i = 0; i < n; i++) out[i] = tagged[i].mv;
+    if (first) {
+      for (i = 0; i < n; i++) {
+        if (sameMove(out[i], first)) { out.splice(i, 1); out.unshift(first); break; }
+      }
+    }
+    return out;
+  }
+
+  function negamax(b, turn, depth, alpha, beta, ctx) {
+    if (++ctx.nodes > ctx.limit) throw ABORT;
+    if ((ctx.nodes & 1023) === 0 && now() > ctx.deadline) throw ABORT;
+    if (depth <= 0) {
+      if (hasWinInOne(b, turn)) return WIN - 3000;
+      // 对方有一步胜威胁：多延长 1 层，看轮到走的一方能否化解（威胁静态搜索）
+      if (depth <= -1 || !hasWinInOne(b, 3 - turn)) return evaluate(b, turn);
+    }
+    var key = hashOf(b, turn);
+    var e = ctx.tt.get(key);
+    var origAlpha = alpha, ttMv = null;
+    if (e) {
+      if (e.d >= depth) {
+        if (e.f === 0) return e.s;
+        if (e.f === 1) { if (e.s > alpha) alpha = e.s; }
+        else if (e.s < beta) beta = e.s;
+        if (alpha >= beta) return e.s;
+      }
+      ttMv = e.mv;
+    }
+    var moves = orderMoves(turn, PPQ.legalMoves({ board: b, turn: turn }), ttMv);
+    var n = moves.length;
+    if (n === 0) return -(WIN - 500); // 无子可动：判负
+    var best = -Infinity, bestMv = null;
+    for (var k = 0; k < n; k++) {
+      var mv = moves[k];
+      var nb = b.slice();
+      var w = PPQ.execMove(nb, turn, mv, null);
+      var sc;
+      if (w === turn) { best = WIN - (100 - depth); bestMv = mv; break; } // 立即获胜：本层最优
+      if (w === 3 - turn) sc = -(WIN - (100 - depth)); // 走完直接送对方获胜
+      else sc = -negamax(nb, 3 - turn, depth - 1, -beta, -alpha, ctx);
+      if (sc > best) { best = sc; bestMv = mv; }
+      if (best > alpha) alpha = best;
+      if (alpha >= beta) break;
+    }
+    ctx.tt.set(key, { d: depth, s: best, f: best <= origAlpha ? 2 : (best >= beta ? 1 : 0), mv: bestMv });
+    return best;
+  }
+
+  // 根节点全量打分（1/2 级用：不做根层剪枝，便于按分数做难度扰动）
+  function rootScores(b, turn, depth, ctx) {
+    var moves = orderMoves(turn, PPQ.legalMoves({ board: b, turn: turn }), null);
+    var out = [];
+    for (var i = 0; i < moves.length; i++) {
+      if (now() > ctx.deadline) throw ABORT;
+      var nb = b.slice();
+      var w = PPQ.execMove(nb, turn, moves[i], null);
+      var sc;
+      if (w === turn) sc = WIN - (100 - depth);
+      else if (w === 3 - turn) sc = -(WIN - (100 - depth));
+      else sc = -negamax(nb, 3 - turn, depth - 1, -Infinity, Infinity, ctx);
+      out.push({ mv: moves[i], score: sc });
+    }
+    return out;
+  }
+
+  // 3 级根节点：α-β 剪枝，只保留最佳着法
+  function rootSearch(b, turn, depth, ctx, firstMv) {
+    var moves = orderMoves(turn, PPQ.legalMoves({ board: b, turn: turn }), firstMv);
+    var alpha = -Infinity, bestSc = -Infinity, bestMv = moves.length ? moves[0] : null;
+    for (var k = 0; k < moves.length; k++) {
+      if (now() > ctx.deadline) throw ABORT;
+      var mv = moves[k];
+      var nb = b.slice();
+      var w = PPQ.execMove(nb, turn, mv, null);
+      var sc;
+      if (w === turn) { bestSc = WIN - (100 - depth); bestMv = mv; break; }
+      if (w === 3 - turn) sc = -(WIN - (100 - depth));
+      else sc = -negamax(nb, 3 - turn, depth - 1, -Infinity, -alpha, ctx);
+      if (sc > bestSc) { bestSc = sc; bestMv = mv; }
+      if (sc > alpha) alpha = sc;
+    }
+    return { mv: bestMv, score: bestSc };
+  }
+
+  function chooseMove(state, level, opts) {
+    level = level || 2;
+    opts = opts || {};
+    var b = state.board, turn = state.turn;
+    var moves = PPQ.legalMoves(state);
+    if (moves.length === 0) return null;
+    var stats = { depth: 0, nodes: 0, ms: 0 };
+    var t_start = now();
+
+    // 一步胜直接选（含所有难度）
+    for (var i = 0; i < moves.length; i++) {
+      var tb = b.slice();
+      if (PPQ.execMove(tb, turn, moves[i], null) === turn) {
+        stats.depth = 1; stats.ms = now() - t_start; stats.instantWin = true;
+        lastStats = stats;
+        return moves[i];
+      }
+    }
+
+    var useAB = level >= 3;
+    var maxDepth = opts.maxDepth || (useAB ? 10 : (level === 2 ? 2 : 1));
+    var budget = useAB ? { nodes: 2000000, time: 1500 } : (level === 2 ? { nodes: 150000, time: 700 } : { nodes: 60000, time: 300 });
+    if (opts.nodeLimit) budget.nodes = opts.nodeLimit;
+    if (opts.timeLimit) budget.time = opts.timeLimit;
+    var start = now();
+    var tt = new Map();
+    var latest = null;   // 1/2 级：根层全部着法的分数
+    var rootBest = null; // 3 级：当前完整深度的最佳着法
+    for (var d = stats.depth + 1; d <= maxDepth; d++) {
+      var ctx = { nodes: 0, limit: budget.nodes - stats.nodes, deadline: start + budget.time, tt: tt };
+      try {
+        if (useAB) rootBest = rootSearch(b, turn, d, ctx, rootBest ? rootBest.mv : null);
+        else latest = rootScores(b, turn, d, ctx);
+        stats.nodes += ctx.nodes;
+        stats.depth = d;
+      } catch (e) {
+        if (e !== ABORT) throw e;
+        stats.nodes += ctx.nodes;
+        break;
+      }
+    }
+    stats.ms = now() - t_start;
+    lastStats = stats;
+    if (useAB) return rootBest ? rootBest.mv : moves[0];
+    if (!latest) { // 极端情况：时间耗尽前连根层都没跑完（几乎不可能），退回静态排序第一
+      latest = moves.map(function (mv) { return { mv: mv, score: orderKey(turn, mv) }; });
+    }
+
+    var jitter = level >= 3 ? 0 : (level === 2 ? 0.08 : 0.9);
+    var bestScore = -Infinity, best = [];
+    for (i = 0; i < latest.length; i++) {
+      var s = latest[i].score + (jitter ? (Math.random() * 2 - 1) * jitter : 0);
+      if (s > bestScore + 1e-9) { bestScore = s; best = [latest[i].mv]; }
+      else if (s >= bestScore - 1e-9) best.push(latest[i].mv);
+    }
+    return best[Math.floor(Math.random() * best.length)];
+  }
+
+  var lastStats = null;
+
+  return {
+    chooseMove: chooseMove,
+    evaluate: evaluate,
+    hasWinInOne: hasWinInOne,
+    COL_VAL: COL_VAL,
+    get lastStats() { return lastStats; }
+  };
+});
