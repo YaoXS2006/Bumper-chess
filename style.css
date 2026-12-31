@@ -56,6 +56,7 @@ body {
 .board-card {
   position: relative;
   flex: none;
+  width: calc(min(74vmin, 600px) + 32px); /* 与 .board 同宽 + 左右内边距，提示文字只在卡内换行，不能撑宽卡片 */
   padding: 14px 16px 12px;
   border-radius: 22px;
   background: linear-gradient(168deg, #f8f0dd 0%, #efe2c6 55%, #e9d9b7 100%);
@@ -412,8 +413,9 @@ body {
 /* ---------- 窄屏 ---------- */
 @media (max-width: 1020px) {
   .layout { flex-direction: column; align-items: center; gap: 18px; padding-top: 14px; }
-  .board { width: min(92vw, 600px); }
-  .side { width: 100%; max-width: min(92vw, 600px); flex: none; }
+  .board-card { width: min(100%, 632px); }
+  .board { width: 100%; }
+  .side { width: 100%; max-width: min(100%, 600px); flex: none; }
   .move-log { max-height: 220px; }
 }
 @media (max-width: 480px) {
