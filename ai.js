@@ -7,6 +7,9 @@
  *   level 3 进阶：迭代加深到 6 层（α-β 剪枝 + 置换表 + 威胁延伸）
  *   level 4 入神：迭代加深到 12 层（α-β 剪枝 + 置换表 + 2 层威胁延伸），
  *                带时间/节点预算（4e6 节点/3s），超时退回上一层的结果
+ * 2–4 级会在最佳着法附近（分差 ≤ NEAR_MARGIN）随机择一以增加变化；
+ * opts.rep 传入局面出现次数表时，走成“同一局面第 3 次出现”的根着法按和棋计（略亏），
+ * 避免局势不亏时主动走向重复和棋。
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory(require('./engine.js'));
@@ -19,6 +22,8 @@
   // 黑子在 A..I 各列的分值（白子取镜像 COL_VAL[8-c]；I 列=终局，不在静态评估里计分）
   var COL_VAL = [0.0, 0.3, 0.6, 1.0, 1.5, 2.2, 3.3, 4.5, 0];
   var THREAT_PENALTY = 2.5; // 叶节点上“轮到走的一方以外的那方存在一步胜”的扣分
+  var DRAW_PEN = 0.5;       // 三次重复和棋的等效分值（略差于均势 → 局势不亏时不主动求和）
+  var NEAR_MARGIN = 0.3;    // 根着法随机挑选：与最佳着法分差不超过此值都可能被选中
   var ABORT = { abort: true };
 
   function now() {
@@ -171,6 +176,11 @@
     return best;
   }
 
+  // 走完这一步后是否形成“同一局面第 3 次出现”（按规则判和棋）
+  function repDraw(ctx, nb, turnAfter) {
+    return !!(ctx.rep && ctx.rep[nb.join('') + '|' + turnAfter] >= 2);
+  }
+
   // 根节点全量打分（1 级用：不做根层剪枝，便于按分数做难度扰动）
   function rootScores(b, turn, depth, ctx) {
     var moves = orderMoves(turn, PPQ.legalMoves({ board: b, turn: turn }), null);
@@ -182,7 +192,10 @@
       var sc;
       if (w === turn) sc = WIN - (100 - depth);
       else if (w === 3 - turn) sc = -(WIN - (100 - depth));
-      else sc = -negamax(nb, 3 - turn, depth - 1, -Infinity, Infinity, ctx);
+      else {
+        sc = -negamax(nb, 3 - turn, depth - 1, -Infinity, Infinity, ctx);
+        if (repDraw(ctx, nb, 3 - turn)) sc = -ctx.drawPen; // 走成三次重复＝和棋
+      }
       out.push({ mv: moves[i], score: sc });
     }
     return out;
@@ -200,11 +213,42 @@
       var sc;
       if (w === turn) { bestSc = WIN - (100 - depth); bestMv = mv; break; }
       if (w === 3 - turn) sc = -(WIN - (100 - depth));
-      else sc = -negamax(nb, 3 - turn, depth - 1, -Infinity, -alpha, ctx);
+      else {
+        sc = -negamax(nb, 3 - turn, depth - 1, -Infinity, -alpha, ctx);
+        if (repDraw(ctx, nb, 3 - turn)) sc = -ctx.drawPen; // 走成三次重复＝和棋
+      }
       if (sc > bestSc) { bestSc = sc; bestMv = mv; }
       if (sc > alpha) alpha = sc;
     }
     return { mv: bestMv, score: bestSc };
+  }
+
+  // 在最终深度上找出所有与最佳着法分差不超过 margin 的根着法（含最佳着法本身），
+  // 供随机择一以增加变化（避免每局都走一模一样的棋）
+  function rootCandidates(b, turn, depth, ctx, rootBest, margin) {
+    var moves = PPQ.legalMoves({ board: b, turn: turn });
+    var out = [rootBest.mv];
+    var thr = rootBest.score - margin;
+    for (var i = 0; i < moves.length; i++) {
+      var mv = moves[i];
+      if (sameMove(mv, rootBest.mv)) continue;
+      var nb = b.slice();
+      var w = PPQ.execMove(nb, turn, mv, null);
+      if (w === turn) { out.push(mv); continue; }
+      if (w === 3 - turn) continue;
+      var sc;
+      if (repDraw(ctx, nb, 3 - turn)) sc = -ctx.drawPen;
+      else {
+        try {
+          sc = -negamax(nb, 3 - turn, depth - 1, -Infinity, -thr, ctx);
+        } catch (e) {
+          if (e === ABORT) return out;
+          throw e;
+        }
+      }
+      if (sc > thr) out.push(mv);
+    }
+    return out;
   }
 
   function chooseMove(state, level, opts) {
@@ -215,6 +259,7 @@
     if (moves.length === 0) return null;
     var stats = { depth: 0, nodes: 0, ms: 0 };
     var t_start = now();
+    var rep = opts.rep || null;
 
     // 一步胜直接选（含所有难度）
     for (var i = 0; i < moves.length; i++) {
@@ -227,6 +272,7 @@
     }
 
     var useAB = level >= 2;
+    var ext = level >= 4 ? 2 : 1;
     var maxDepth = opts.maxDepth || (level >= 4 ? 12 : (level === 3 ? 6 : (level === 2 ? 4 : 2)));
     var budget = level >= 4 ? { nodes: 4000000, time: 3000 }
       : (level === 3 ? { nodes: 1000000, time: 1000 }
@@ -239,7 +285,7 @@
     var latest = null;   // 1/2 级：根层全部着法的分数
     var rootBest = null; // 3 级：当前完整深度的最佳着法
     for (var d = stats.depth + 1; d <= maxDepth; d++) {
-      var ctx = { nodes: 0, limit: budget.nodes - stats.nodes, deadline: start + budget.time, tt: tt, ext: level >= 4 ? 2 : 1 };
+      var ctx = { nodes: 0, limit: budget.nodes - stats.nodes, deadline: start + budget.time, tt: tt, ext: ext, rep: rep, drawPen: DRAW_PEN };
       try {
         if (useAB) rootBest = rootSearch(b, turn, d, ctx, rootBest ? rootBest.mv : null);
         else latest = rootScores(b, turn, d, ctx);
@@ -250,6 +296,20 @@
         stats.nodes += ctx.nodes;
         break;
       }
+    }
+    if (useAB && rootBest && stats.depth >= 1) {
+      // 在最佳着法附近随机择一：打破固定招法，并在不亏时避开三次重复和棋
+      var sctx = {
+        nodes: 0,
+        limit: Math.max(2000, Math.round(budget.nodes * 0.35)),
+        deadline: now() + Math.round(budget.time * 0.5),
+        tt: tt, ext: ext, rep: rep, drawPen: DRAW_PEN
+      };
+      var cands = rootCandidates(b, turn, stats.depth, sctx, rootBest, NEAR_MARGIN);
+      stats.nodes += sctx.nodes;
+      stats.ms = now() - t_start;
+      lastStats = stats;
+      return cands[Math.floor(Math.random() * cands.length)];
     }
     stats.ms = now() - t_start;
     lastStats = stats;

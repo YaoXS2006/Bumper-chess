@@ -455,7 +455,7 @@
     setTimeout(function () {
       if (token !== S.aiToken || S.game.winner || S.mode !== 'pve' || S.game.turn === S.humanColor) return;
       var mv = null;
-      try { mv = AI.chooseMove(S.game, S.level); } catch (err) { console.error(err); }
+      try { mv = AI.chooseMove(S.game, S.level, { rep: S.rep }); } catch (err) { console.error(err); }
       if (token !== S.aiToken) return;
       S.thinking = false;
       S.busy = false;
