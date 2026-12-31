@@ -2,6 +2,8 @@
 
 9×9 棋盘的双人碰撞棋，纯前端实现（HTML + CSS + 原生 JavaScript，无任何依赖）。用浏览器打开 `index.html` 即可玩。
 
+**在线试玩：https://yaoxs2006.github.io/Bumper-chess/**
+
 ## 玩法速览
 
 - 9×9 棋盘，列 A–I、行 1–9；**黑方先手**。黑方目标：任意黑子停在 I 列；白方目标：任意白子停在 A 列。
@@ -34,4 +36,5 @@
 
 ## 运行
 
-直接用浏览器打开 `index.html`，或用任意静态文件服务器托管。
+- 在线试玩：https://yaoxs2006.github.io/Bumper-chess/
+- 本地：直接用浏览器打开 `index.html`，或用任意静态文件服务器托管。
