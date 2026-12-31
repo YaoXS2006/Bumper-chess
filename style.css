@@ -2,7 +2,9 @@
 * { box-sizing: border-box; }
 
 :root {
-  color-scheme: dark;
+  /* 页面为自绘配色：声明“仅浅色”以避免手机浏览器的强制深色/自动反转把浅色棋盘和白子压暗 */
+  color-scheme: only light;
+  scrollbar-color: #3e4660 transparent;
   --txt: #e9ecf6;
   --muted: #98a1bd;
   --panel: rgba(255, 255, 255, .045);
