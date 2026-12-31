@@ -3,9 +3,10 @@
  * 依赖 engine.js：浏览器下读 window.PPQ，Node 下 require('./engine.js')。
  * 对外接口：PPQAI.chooseMove(state, level) -> {type:'add',to} | {type:'move',from,to}
  *   level 1 入门：2 层搜索（会防对方一步胜）+ 较大随机扰动
- *   level 2 普通：迭代加深到 6 层（α-β 剪枝 + 置换表 + 威胁延伸）
- *   level 3 进阶：迭代加深到 10 层（α-β 剪枝 + 置换表 + 上轮最佳着法优先），
- *                带时间/节点预算，超时退回上一层的结果
+ *   level 2 普通：迭代加深到 4 层（α-β 剪枝 + 置换表 + 威胁延伸）
+ *   level 3 进阶：迭代加深到 6 层（α-β 剪枝 + 置换表 + 威胁延伸）
+ *   level 4 入神：迭代加深到 12 层（α-β 剪枝 + 置换表 + 2 层威胁延伸），
+ *                带时间/节点预算（4e6 节点/3s），超时退回上一层的结果
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory(require('./engine.js'));
@@ -135,8 +136,8 @@
     if ((ctx.nodes & 1023) === 0 && now() > ctx.deadline) throw ABORT;
     if (depth <= 0) {
       if (hasWinInOne(b, turn)) return WIN - 3000;
-      // 对方有一步胜威胁：多延长 1 层，看轮到走的一方能否化解（威胁静态搜索）
-      if (depth <= -1 || !hasWinInOne(b, 3 - turn)) return evaluate(b, turn);
+      // 对方有一步胜威胁：继续延长（普通/进阶 1 层、入神 2 层），看轮到走的一方能否化解
+      if (depth <= -ctx.ext || !hasWinInOne(b, 3 - turn)) return evaluate(b, turn);
     }
     var key = hashOf(b, turn);
     var e = ctx.tt.get(key);
@@ -187,7 +188,7 @@
     return out;
   }
 
-  // 2/3 级根节点：α-β 剪枝，只保留最佳着法
+  // 2/3/4 级根节点：α-β 剪枝，只保留最佳着法
   function rootSearch(b, turn, depth, ctx, firstMv) {
     var moves = orderMoves(turn, PPQ.legalMoves({ board: b, turn: turn }), firstMv);
     var alpha = -Infinity, bestSc = -Infinity, bestMv = moves.length ? moves[0] : null;
@@ -226,8 +227,11 @@
     }
 
     var useAB = level >= 2;
-    var maxDepth = opts.maxDepth || (level >= 3 ? 10 : (level === 2 ? 6 : 2));
-    var budget = level >= 3 ? { nodes: 2000000, time: 1500 } : (level === 2 ? { nodes: 1000000, time: 1000 } : { nodes: 150000, time: 400 });
+    var maxDepth = opts.maxDepth || (level >= 4 ? 12 : (level === 3 ? 6 : (level === 2 ? 4 : 2)));
+    var budget = level >= 4 ? { nodes: 4000000, time: 3000 }
+      : (level === 3 ? { nodes: 1000000, time: 1000 }
+      : (level === 2 ? { nodes: 400000, time: 600 }
+      : { nodes: 150000, time: 400 }));
     if (opts.nodeLimit) budget.nodes = opts.nodeLimit;
     if (opts.timeLimit) budget.time = opts.timeLimit;
     var start = now();
@@ -235,7 +239,7 @@
     var latest = null;   // 1/2 级：根层全部着法的分数
     var rootBest = null; // 3 级：当前完整深度的最佳着法
     for (var d = stats.depth + 1; d <= maxDepth; d++) {
-      var ctx = { nodes: 0, limit: budget.nodes - stats.nodes, deadline: start + budget.time, tt: tt };
+      var ctx = { nodes: 0, limit: budget.nodes - stats.nodes, deadline: start + budget.time, tt: tt, ext: level >= 4 ? 2 : 1 };
       try {
         if (useAB) rootBest = rootSearch(b, turn, d, ctx, rootBest ? rootBest.mv : null);
         else latest = rootScores(b, turn, d, ctx);
