@@ -71,11 +71,23 @@
 
   /* ---------- 规则辅助 ---------- */
 
+  // 轮到 state.turn 的一方是否存在一步直接获胜的着法
+  function hasWinInOne(state) {
+    var ms = PPQ.legalMoves(state);
+    for (var i = 0; i < ms.length; i++) {
+      var nb = state.board.slice();
+      if (PPQ.execMove(nb, state.turn, ms[i], null) === state.turn) return true;
+    }
+    return false;
+  }
+
   function wouldLose(mv) {
-    // 走完这一步是否直接让对方获胜（仅作提示用）
+    // 走完这一步是否会让对方立即获胜（仅作提示用）：
+    // 对方当场判胜（自己把对方棋子撞进己方大本营等），或走完后对方下一步即有获胜着法
     try {
       var r = PPQ.applyMove(S.game, mv, { events: false });
-      return r.state.winner !== 0 && r.state.winner !== S.game.turn;
+      if (r.state.winner !== 0) return r.state.winner !== S.game.turn;
+      return hasWinInOne(r.state);
     } catch (e) { return false; }
   }
 
