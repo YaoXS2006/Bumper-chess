@@ -3,7 +3,7 @@
  * 依赖 engine.js：浏览器下读 window.PPQ，Node 下 require('./engine.js')。
  * 对外接口：PPQAI.chooseMove(state, level) -> {type:'add',to} | {type:'move',from,to}
  *   level 1 入门：2 层搜索（会防对方一步胜）+ 较大随机扰动
- *   level 2 普通：3 层搜索（算到己方下一手的威胁）+ 轻微随机扰动
+ *   level 2 普通：迭代加深到 6 层（α-β 剪枝 + 置换表 + 威胁延伸）
  *   level 3 进阶：迭代加深到 10 层（α-β 剪枝 + 置换表 + 上轮最佳着法优先），
  *                带时间/节点预算，超时退回上一层的结果
  */
@@ -170,7 +170,7 @@
     return best;
   }
 
-  // 根节点全量打分（1/2 级用：不做根层剪枝，便于按分数做难度扰动）
+  // 根节点全量打分（1 级用：不做根层剪枝，便于按分数做难度扰动）
   function rootScores(b, turn, depth, ctx) {
     var moves = orderMoves(turn, PPQ.legalMoves({ board: b, turn: turn }), null);
     var out = [];
@@ -187,7 +187,7 @@
     return out;
   }
 
-  // 3 级根节点：α-β 剪枝，只保留最佳着法
+  // 2/3 级根节点：α-β 剪枝，只保留最佳着法
   function rootSearch(b, turn, depth, ctx, firstMv) {
     var moves = orderMoves(turn, PPQ.legalMoves({ board: b, turn: turn }), firstMv);
     var alpha = -Infinity, bestSc = -Infinity, bestMv = moves.length ? moves[0] : null;
@@ -225,9 +225,9 @@
       }
     }
 
-    var useAB = level >= 3;
-    var maxDepth = opts.maxDepth || (useAB ? 10 : (level === 2 ? 3 : 2));
-    var budget = useAB ? { nodes: 2000000, time: 1500 } : (level === 2 ? { nodes: 300000, time: 700 } : { nodes: 150000, time: 400 });
+    var useAB = level >= 2;
+    var maxDepth = opts.maxDepth || (level >= 3 ? 10 : (level === 2 ? 6 : 2));
+    var budget = level >= 3 ? { nodes: 2000000, time: 1500 } : (level === 2 ? { nodes: 1000000, time: 1000 } : { nodes: 150000, time: 400 });
     if (opts.nodeLimit) budget.nodes = opts.nodeLimit;
     if (opts.timeLimit) budget.time = opts.timeLimit;
     var start = now();
@@ -254,7 +254,7 @@
       latest = moves.map(function (mv) { return { mv: mv, score: orderKey(turn, mv) }; });
     }
 
-    var jitter = level >= 3 ? 0 : (level === 2 ? 0.12 : 0.7);
+    var jitter = level >= 2 ? 0 : 0.7;
     var bestScore = -Infinity, best = [];
     for (i = 0; i < latest.length; i++) {
       var s = latest[i].score + (jitter ? (Math.random() * 2 - 1) * jitter : 0);
