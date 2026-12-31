@@ -145,7 +145,7 @@
       var el = sqEls[i], v = b[i];
       el.classList.toggle('b', v === BLACK);
       el.classList.toggle('w', v === WHITE);
-      el.classList.remove('sel', 'target', 'danger', 'addable', 'movable', 'last-from', 'last-to', 'win');
+      el.classList.remove('sel', 'target', 'danger', 'danger-add', 'addable', 'movable', 'last-from', 'last-to', 'win');
     }
     var over = !!g.winner;
     var interactive = !over && !S.busy && (S.mode === 'pvp' || g.turn === S.humanColor);
@@ -157,11 +157,22 @@
 
     if (interactive) {
       var turn = g.turn, hc = PPQ.homeCol(turn);
+      // 先算选中棋子的可走目标：这些格子哪怕在己方大本营里，点击也按“走子”处理，
+      // 其危险标记由走子判定给出，不能沿用“投放”的危险标记
+      var targets = null;
+      if (S.selection >= 0) {
+        targets = {};
+        var sr = Math.floor(S.selection / N), sc = S.selection % N;
+        for (var k2 = 0; k2 < 4; k2++) {
+          var tr = sr + PPQ.DIRS[k2][0], tc = sc + PPQ.DIRS[k2][1];
+          if (tr >= 0 && tr < N && tc >= 0 && tc < N && b[tr * N + tc] === EMPTY) targets[tr * N + tc] = true;
+        }
+      }
       for (var r = 0; r < N; r++) {
         var hi = r * N + hc;
         if (b[hi] === EMPTY) {
           sqEls[hi].classList.add('addable');
-          if (wouldLose({ type: 'add', to: hi })) sqEls[hi].classList.add('danger');
+          if (!(targets && targets[hi]) && wouldLose({ type: 'add', to: hi })) sqEls[hi].classList.add('danger-add');
         }
       }
       for (var p = 0; p < N * N; p++) {
@@ -174,15 +185,11 @@
       }
       if (S.selection >= 0) {
         sqEls[S.selection].classList.add('sel');
-        var sr = Math.floor(S.selection / N), sc = S.selection % N;
-        for (var k2 = 0; k2 < 4; k2++) {
-          var tr = sr + PPQ.DIRS[k2][0], tc = sc + PPQ.DIRS[k2][1];
-          if (tr < 0 || tr >= N || tc < 0 || tc >= N) continue;
-          var ti = tr * N + tc;
-          if (b[ti] !== EMPTY) continue;
-          var mv = { type: 'move', from: S.selection, to: ti };
-          sqEls[ti].classList.add('target');
-          if (wouldLose(mv)) sqEls[ti].classList.add('danger');
+        for (var ti in targets) {
+          var tix = +ti;
+          var mv = { type: 'move', from: S.selection, to: tix };
+          sqEls[tix].classList.add('target');
+          if (wouldLose(mv)) sqEls[tix].classList.add('danger');
         }
       }
     }
@@ -236,7 +243,7 @@
       txt = '已选中 ' + PPQ.label(S.selection) + '：点击高亮空格移动；红圈「!」会让对方立即获胜。';
     } else {
       var hc = g.turn === BLACK ? 'A' : 'I';
-      txt = '点击己方棋子选中并移动；或点击 ' + hc + ' 列（己方大本营）里带「＋」的空格直接投放新子。';
+      txt = '点击己方棋子选中并移动；或点击 ' + hc + ' 列（己方大本营）里的空格（「＋」）直接投放新子，红圈「!」表示在该格投放会让对方立即获胜。';
     }
     $('hint').textContent = txt;
   }
